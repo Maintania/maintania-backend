@@ -11,10 +11,42 @@ def fetch_user_repos():
     return response.json()
 
 
-def fetch_repo_issues(owner, repo):
+def fetch_repo_issues(owner, repo, state, per_page, page, max_pages):
 
-    url = f"https://api.github.com/repos/{owner}/{repo}/issues"
+    all_issues = []
 
-    response = requests.get(url, headers=GITHUB_HEADERS)
+    current_page = page
 
-    return response.json()
+    while current_page < page + max_pages:
+        print(f'{current_page} in while')
+        url = f"https://api.github.com/repos/{owner}/{repo}/issues"
+
+        params = {
+            "state": state,
+            "per_page": per_page,
+            "page": current_page,
+            "direction": "asc"
+
+        }
+
+        response = requests.get(
+            url,
+            headers=GITHUB_HEADERS,
+            params=params
+        )
+        print(response.json())
+        if response.status_code != 200:
+            print("GitHub API error:", response.text)
+            break
+        issues = response.json()
+
+        if not issues:
+            print('in not issues')
+            break
+
+        all_issues.extend(issues)
+        print(f'{current_page} in while')
+
+        current_page += 1
+
+    return all_issues

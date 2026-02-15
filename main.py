@@ -4,6 +4,9 @@ from models import Base, Repository, Issue
 import github_service
 import ai_service
 import json
+import requests
+from config import GITHUB_HEADERS
+
 
 app = FastAPI()
 
@@ -15,6 +18,16 @@ Base.metadata.create_all(bind=engine)
 def home():
     return {"message": "GitHub AI Assistant running"}
 
+
+
+@app.get("/rate-limit")
+def check_rate_limit():
+
+    url = "https://api.github.com/rate_limit"
+
+    response = requests.get(url, headers=GITHUB_HEADERS)
+
+    return response.json()
 
 # Fetch and store repos
 @app.get("/repos/store")
@@ -51,20 +64,33 @@ def store_repos():
     return {"saved_repos": saved}
 
 
-# Fetch and store issues
 @app.get("/repos/{owner}/{repo}/issues/store")
-def store_issues(owner: str, repo: str):
+def store_issues(
+    owner: str,
+    repo: str,
+    state: str = "open",
+    per_page: int = 30,
+    page: int = 1,
+    max_pages: int = 1
+):
 
     db = SessionLocal()
 
-    issues = github_service.fetch_repo_issues(owner, repo)
+    issues = github_service.fetch_repo_issues(
+        owner,
+        repo,
+        state,
+        per_page,
+        page,
+        max_pages
+    )
 
     saved = []
 
     for issue in issues:
 
         exists = db.query(Issue).filter(
-            Issue.github_id == issue["id"]
+            Issue.github_id == int(issue["id"])
         ).first()
 
         if not exists:
@@ -86,4 +112,6 @@ def store_issues(owner: str, repo: str):
 
     db.close()
 
-    return {"saved_issues": saved}
+    return {
+        "saved_count": len(saved)
+    }
