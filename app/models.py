@@ -70,3 +70,18 @@ class CommitFile(Base):
     additions = Column(Integer)
     deletions = Column(Integer)
     changes = Column(Integer)
+
+
+class FixKnowledge(Base):
+    __tablename__ = "fix_knowledge"
+    id = Column(Integer, primary_key=True)
+    issue_id = Column(Integer, ForeignKey("issues.id"))
+    issue_title = Column(Text)
+    issue_body = Column(Text)
+    pr_title = Column(Text)
+    commit_message = Column(Text)
+    filename = Column(String)
+    patch = Column(Text)
+    created_at = Column(DateTime)
+    repo_id = Column(Integer, ForeignKey("repos.id"))
+    embedding = Column(Text)

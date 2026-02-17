@@ -1,8 +1,9 @@
+import numpy as np
 from app.github import *
 from app.database import SessionLocal
 from app.models import *
 from sqlalchemy import func, desc
-from fastapi import FastAPI, Depends, Query
+from fastapi import FastAPI, Depends, Query, APIRouter, Body
 from sqlalchemy.orm import Session
 from datetime import datetime
 from app.database import engine, get_db
@@ -15,8 +16,23 @@ from app.github import (
 )
 import time
 
+from sentence_transformers import SentenceTransformer
+import json
+from app.llm_service import generate_fix
+
+from pydantic import BaseModel
+
+
+class FixRequest(BaseModel):
+    repo_id: int
+    title: str
+    body: str
+
+embedding_model = SentenceTransformer("all-MiniLM-L6-v2")
+
 
 app = FastAPI()
+router = APIRouter()
 
 models.Base.metadata.create_all(bind=engine)
 
@@ -45,6 +61,49 @@ def get_latest_issue_timestamp(db: Session):
 
     return latest
 
+
+
+def cosine_similarity(vec1, vec2):
+
+    v1 = np.array(vec1)
+    v2 = np.array(vec2)
+
+    return float(
+        np.dot(v1, v2) /
+        (np.linalg.norm(v1) * np.linalg.norm(v2))
+    )
+
+def find_similar_fixes(db, query_embedding, limit=5):
+
+    from app.models import FixKnowledge
+
+    rows = db.query(FixKnowledge).all()
+
+    results = []
+
+    for row in rows:
+
+        stored_embedding = json.loads(row.embedding)
+
+        score = cosine_similarity(query_embedding, stored_embedding)
+
+        results.append({
+            "score": score,
+            "data": row
+        })
+
+    results.sort(key=lambda x: x["score"], reverse=True)
+
+    return results[:limit]
+
+
+def create_embedding(text: str):
+    """
+    Convert text into vector embedding
+    """
+    embedding = embedding_model.encode(text)
+
+    return embedding.tolist()
 
 
 @app.get("/rate-limit")
@@ -271,7 +330,6 @@ def sync_fixes(
             for c in commits:
 
                 commit_detail = get_commit(owner, repo, c["sha"])
-
                 # CREATE commit linked to PR
                 commit = Commit(
                     sha=c["sha"],
@@ -310,14 +368,241 @@ def sync_fixes(
         processed_count=processed_count+1
         if processed_count % batch_size == 0:
             print(f"Processed {processed_count} issues. Sleeping for {sleep_time} seconds to avoid API limits...")
-            time.sleep(sleep_time)
+            # time.sleep(sleep_time)
 
     return {
         "prs": total_pr,
         "commits": total_commits,
         "files": total_files,
         "processed_issues": processed_count
-
     }
 
 
+@app.get("/issues/{issue_id}/files")
+def get_issue_files(issue_id: int, db: Session = Depends(get_db)):
+
+    files = db.query(CommitFile) \
+        .join(Commit, Commit.id == CommitFile.commit_id) \
+        .join(PullRequest, PullRequest.id == Commit.pr_id) \
+        .filter(PullRequest.issue_id == issue_id) \
+        .all()
+
+    return [
+        {
+            "id": file.id,
+            "filename": file.filename,
+            "patch": file.patch,
+            "additions": file.additions,
+            "deletions": file.deletions,
+            "changes": file.changes
+        }
+        for file in files
+    ]
+
+
+@app.post("/fix-knowledge/build")
+def build_fix_knowledge(limit: int = 100, db: Session = Depends(get_db)):
+
+    processed_issue_ids = db.query(FixKnowledge.issue_id).distinct().subquery()
+
+    issues = db.query(Issue).filter(
+        Issue.state == "closed",
+        Issue.fix_synced == 1,
+        ~Issue.id.in_(processed_issue_ids)
+    ).limit(limit).all()
+    print(len(issues))
+    total = 1
+
+    for issue in issues:
+        print(f"{total}. started for issue: {issue.id}")
+        prs = db.query(PullRequest).filter(
+            PullRequest.issue_id == issue.id
+        ).all()
+
+        for pr in prs:
+
+            commits = db.query(Commit).filter(
+                Commit.pr_id == pr.id
+            ).all()
+
+            for commit in commits:
+
+                files = db.query(CommitFile).filter(
+                    CommitFile.commit_id == commit.id
+                ).all()
+
+                for file in files:
+
+                    if not file.patch:
+                        continue
+
+                    exists = db.query(FixKnowledge).filter(
+                        FixKnowledge.issue_id == issue.id,
+                        FixKnowledge.filename == file.filename,
+                        FixKnowledge.patch == file.patch
+                    ).first()
+
+                    if exists:
+                        continue
+
+                    # Create text for embedding
+                    text = f"""
+                    Issue: {issue.title}
+                    {issue.body}
+
+                    PR: {pr.title}
+
+                    Commit: {commit.message}
+
+                    File: {file.filename}
+
+                    Patch:
+                    {file.patch}
+                    """
+
+                    # Generate embedding
+                    embedding = embedding_model.encode(text).tolist()
+
+                    fix = FixKnowledge(
+                        issue_id=issue.id,
+                        issue_title=issue.title,
+                        issue_body=issue.body,
+                        pr_title=pr.title,
+                        commit_message=commit.message,
+                        filename=file.filename,
+                        patch=file.patch,
+                        repo_id=issue.repo_id,
+                        embedding=json.dumps(embedding),
+                        created_at=datetime.utcnow()
+                    )
+
+                    db.add(fix)
+                    total += 1
+
+    db.commit()
+
+    return {
+        "fixes_created": total
+    }
+
+
+@app.post("/ai/similar-fix")
+def suggest_fix(
+    issue_title: str = Body(...),
+    issue_body: str = Body(...),
+    db: Session = Depends(get_db)
+):
+
+    # Step 1: create query embedding
+    query_text = f"{issue_title}\n{issue_body}"
+
+    query_embedding = embedding_model.encode(query_text).tolist()
+
+    # Step 2: load all FixKnowledge rows
+    rows = db.query(FixKnowledge).all()
+
+    similarities = []
+
+    for row in rows:
+
+        if not row.embedding:
+            continue
+
+        stored_embedding = json.loads(row.embedding)
+
+        score = cosine_similarity(query_embedding, stored_embedding)
+
+        similarities.append({
+            "score": score,
+            "row": row
+        })
+
+    # Step 3: sort by similarity
+    similarities.sort(key=lambda x: x["score"], reverse=True)
+
+    # Step 4: take top 5
+    top_matches = similarities[:5]
+
+    # Step 5: prepare response
+    results = []
+
+    for item in top_matches:
+
+        row = item["row"]
+
+        results.append({
+            "similarity": round(item["score"], 4),
+            "issue_title": row.issue_title,
+            "commit_message": row.commit_message,
+            "filename": row.filename,
+            "patch": row.patch,
+            "pr_title": row.pr_title
+        })
+
+    return {
+        "query": issue_title,
+        "matches": results
+    }
+
+
+
+@app.post("/ai/suggest-fix")
+def suggest_fix(request: FixRequest, db: Session = Depends(get_db)):
+
+    # Step 1: Create embedding for NEW issue
+    text = f"{request.title}\n{request.body}"
+    query_embedding = create_embedding(text)
+
+    # Step 2: Load knowledge base
+    fixes = db.query(FixKnowledge).filter(
+        FixKnowledge.repo_id == request.repo_id
+    ).all()
+
+    # Step 3: Find best matches
+    scored = []
+    print(f"fixes found : {len(fixes)}")
+    for fix in fixes:
+
+        emb = json.loads(fix.embedding)
+
+        score = cosine_similarity(query_embedding, emb)
+
+        scored.append((score, fix))
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    best_fixes = [x[1] for x in scored[:3]]
+
+    # Step 4: Prepare context
+    context = ""
+
+    for fix in best_fixes:
+
+        context += f"""
+Issue: {fix.issue_title}
+Fix: {fix.commit_message}
+File: {fix.filename}
+Patch:
+{fix.patch}
+"""
+
+    # Step 5: Call LLM
+
+    issue_obj = type("IssueObj", (), {
+        "title": request.title,
+        "body": request.body
+    })
+    print('called generate_fix')
+    result = generate_fix(issue_obj, "", context)
+
+    return {
+        "suggested_fix": result,
+        "references": [
+            {
+                "id": fix.id,
+                "issue": fix.issue_title,
+                "file": fix.filename
+            }
+            for fix in best_fixes
+        ]
+    }
