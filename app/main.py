@@ -1,11 +1,9 @@
-from fastapi.responses import JSONResponse, RedirectResponse
 import numpy as np
 from app.github import *
 from app.database import SessionLocal
-from app.github_service import comment_on_issue, get_installation_repos, get_installation_token
 from app.models import *
 from sqlalchemy import func, desc
-from fastapi import FastAPI, Depends, Query, APIRouter, Body, Request
+from fastapi import FastAPI, Depends, Query, APIRouter, Body
 from sqlalchemy.orm import Session
 from datetime import datetime
 from app.database import engine, get_db
@@ -37,7 +35,6 @@ app = FastAPI()
 router = APIRouter()
 
 models.Base.metadata.create_all(bind=engine)
-INSTALLATIONS = {}
 
 def parse_github_date(date_str):
 
@@ -122,70 +119,6 @@ def check_rate_limit():
 @app.get("/")
 def root():
     return {"message": "AI GitHub Assistant running"}
-
-
-@app.get("/login")
-def login():
-    return  {"message":"you are logined"}
-
-
-@app.get("/github/callback")
-async def github_callback(request: Request):
-   print("FULL URL:", request.url)
-   print("QUERY:", request.query_params)
-
-   installation_id = request.query_params.get("installation_id")
-
-   if not installation_id:
-        return JSONResponse({"error": "missing installation_id"}, status_code=400)
-
-   print("Installation ID:", installation_id)
-
-   installation_id = request.query_params.get("installation_id")
-
-   
-   print("Installation ID:", installation_id)
-
-   INSTALLATIONS["current"] = installation_id
-
-   return RedirectResponse("http://localhost:3000/dashboard") 
- 
-
-@app.get("/github/repos")
-async def list_repos():
- 
-    installation_id = INSTALLATIONS.get("current")
-
-    if not installation_id:
-        return {"error": "No installation found"}
-
-    repos = get_installation_repos(installation_id)
-
-    return repos
-
-@app.post("/github/webhook")
-async def github_webhook(request: Request):
-
-    payload = await request.json()
-
-    if payload.get("action") == "opened":
-
-        installation_id = payload["installation"]["id"]
-        issue_number = payload["issue"]["number"]
-        repo_name = payload["repository"]["name"]
-        owner = payload["repository"]["owner"]["login"]
-
-        comment_on_issue(
-            installation_id,
-            owner,
-            repo_name,
-            issue_number,
-            "Issue received 👀 Maintania will analyze this."
-        )
-
-    return {"ok": True}
-
-
 
 @app.get("/repos/{username}")
 def fetch_and_store_repos(username: str, db: Session = Depends(get_db)):
